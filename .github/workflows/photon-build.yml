@@ -1,0 +1,191 @@
+# Photon build of the community branch plugin.
+#
+# Builds the plugin jar (with its unit tests) and the matching sonarqube-webapp.zip,
+# runs upstream's integration test against them, and on a `*-photon.*` tag publishes
+# both with SHA256SUMS as a GitHub release.
+# Upstream's build.yml is disabled in this fork; see UPSTREAM-SYNC.md.
+name: photon-build
+
+on:
+  push:
+    branches:
+      - 'photon/**'
+    tags:
+      - '*-photon.*'
+  pull_request:
+    branches:
+      - 'photon/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: photon-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prep:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.init.outputs.version }}
+      sonarqube: ${{ steps.init.outputs.sonarqube }}
+      webapp_tag: ${{ steps.init.outputs.webapp_tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Read versions
+        id: init
+        run: |
+          set -euo pipefail
+          VERSION=$(grep '^version=' gradle.properties | cut -d'=' -f2)
+          SQ=$(sed -n "s/^def sonarqubeVersion = '\(.*\)'$/\1/p" build.gradle)
+          # 26.12.0.136340 -> sqcb-26.12.0
+          WEBAPP_TAG="sqcb-$(echo "$SQ" | cut -d. -f1-3)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "sonarqube=${SQ}" >> "$GITHUB_OUTPUT"
+          echo "webapp_tag=${WEBAPP_TAG}" >> "$GITHUB_OUTPUT"
+          echo "plugin ${VERSION}, SonarQube ${SQ}, webapp ${WEBAPP_TAG}"
+      - name: Tag matches the plugin version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          if [ "${GITHUB_REF_NAME}" != "${{ steps.init.outputs.version }}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} != gradle.properties version ${{ steps.init.outputs.version }}"
+            exit 1
+          fi
+
+  plugin:
+    needs: prep
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Java 21
+        uses: actions/setup-java@v6
+        with:
+          java-version: 21
+          java-package: jdk
+          distribution: 'zulu'
+      - name: Cache deps
+        uses: actions/cache@v6
+        with:
+          path: ~/.gradle/caches
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+      - name: Build and test
+        # `build` runs the unit tests; a failing test fails the job.
+        run: ./gradlew clean build
+      - name: Check the jar
+        run: |
+          set -euo pipefail
+          JAR="build/libs/sonarqube-community-branch-plugin-${{ needs.prep.outputs.version }}.jar"
+          test -f "$JAR"
+          unzip -p "$JAR" META-INF/MANIFEST.MF | tee manifest.txt
+          grep -q '^Premain-Class:' manifest.txt
+          grep -q "^Plugin-Version: ${{ needs.prep.outputs.version }}" manifest.txt
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-reports
+          path: build/reports/tests
+      - name: Archive plugin
+        uses: actions/upload-artifact@v7
+        with:
+          name: plugin
+          path: build/libs/sonarqube-community-branch-plugin-${{ needs.prep.outputs.version }}.jar
+          if-no-files-found: error
+
+  webapp:
+    needs: prep
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Submodule is the matching SonarQube webapp tag
+        run: |
+          set -euo pipefail
+          WANT=$(git ls-remote https://github.com/SonarSource/sonarqube-webapp.git "refs/tags/${{ needs.prep.outputs.webapp_tag }}^{}" "refs/tags/${{ needs.prep.outputs.webapp_tag }}" | awk 'NR==1{print $1}')
+          HAVE=$(git -C sonarqube-webapp rev-parse HEAD)
+          echo "submodule ${HAVE}, ${{ needs.prep.outputs.webapp_tag }} ${WANT}"
+          if [ -z "$WANT" ] || [ "$WANT" != "$HAVE" ]; then
+            echo "::error::sonarqube-webapp submodule is not ${{ needs.prep.outputs.webapp_tag }}"
+            exit 1
+          fi
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: 'yarn'
+          cache-dependency-path: sonarqube-webapp/yarn.lock
+      - name: Set up symlink
+        run: ./sonarqube-webapp-addons/setup.sh
+      - name: Install dependencies
+        working-directory: sonarqube-webapp
+        run: yarn install --no-immutable
+      - name: Build frontend
+        working-directory: sonarqube-webapp
+        run: yarn nx run sq-server:build
+      - name: Create webapp zip
+        working-directory: sonarqube-webapp/apps/sq-server/build/webapp
+        run: |
+          set -euo pipefail
+          test -f index.html
+          zip -q -r "${GITHUB_WORKSPACE}/sonarqube-webapp.zip" ./*
+      - name: Archive webapp
+        uses: actions/upload-artifact@v7
+        with:
+          name: webapp
+          path: sonarqube-webapp.zip
+          if-no-files-found: error
+
+  integration-test:
+    # Upstream's release-candidate harness (scripts/integration-test.sh): starts SonarQube
+    # with this build, runs main, branch and PR analyses, waits for their CE tasks, checks
+    # PR decoration against a mock of every ALM and the webapp addons in a browser.
+    needs: prep
+    uses: ./.github/workflows/integration-test.yml
+
+  release:
+    needs: [prep, plugin, webapp, integration-test]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artefacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum sonarqube-community-branch-plugin-*.jar sonarqube-webapp.zip | tee SHA256SUMS
+      - name: GitHub release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          {
+            echo "Photon build of the community branch plugin for SonarQube Community Build ${{ needs.prep.outputs.sonarqube }}."
+            echo
+            echo "- Source: ${GITHUB_SHA} on ${{ github.repository }}"
+            echo "- Webapp: SonarSource/sonarqube-webapp ${{ needs.prep.outputs.webapp_tag }} with this repo's addons"
+            echo "- Build: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } > notes.md
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes-file notes.md \
+            --verify-tag \
+            sonarqube-community-branch-plugin-*.jar sonarqube-webapp.zip SHA256SUMS
